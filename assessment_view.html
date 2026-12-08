@@ -1,0 +1,465 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assessment Response — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <a href="assessments.html" class="btn btn-outline btn-sm" style="margin-bottom:16px"><i class="fa-solid fa-arrow-left"></i> Back to Assessments</a>
+    <div id="flash"></div>
+    <div id="content"></div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('assessments');
+
+  const rawId = new URLSearchParams(location.search).get('id');
+  const id = rawId != null ? String(rawId).trim() : '';
+
+  function str(v) { return v === null || v === undefined ? '' : String(v).trim(); }
+  function normAns(v) { return str(v).toLowerCase(); }
+  function keyset() { const s = new Set(); for (const k of arguments) { const v = str(k); if (v) s.add(v); } return s; }
+  function hasAny(setA, setB) { for (const v of setB) if (setA.has(v)) return true; return false; }
+  function uniqVals(arr) { const seen = new Set(); const out = []; (arr || []).forEach(v => { if (v === null || v === undefined || v === '') return; const k = typeof v === 'number' ? ('n:' + v) : ('s:' + String(v)); if (seen.has(k)) return; seen.add(k); out.push(v); }); return out; }
+  function isNumericId(v) { return /^-?\d+$/.test(str(v)); }
+  function toNumericId(v) { const s = str(v); if (!isNumericId(s)) return null; const n = Number(s); return Number.isFinite(n) ? n : null; }
+
+  async function fetchAllRows(table, filterCol, filterVals) {
+    try {
+      let q = supabaseClient.from(table).select('*');
+      if (filterCol && Array.isArray(filterVals) && filterVals.length) q = q.in(filterCol, filterVals);
+      const { data, error } = await q;
+      if (error) throw error;
+      return Array.isArray(data) ? data : [];
+    } catch (e) {
+      console.warn('[assessment_view] targeted fetch failed for', table, filterCol || '', e && e.message ? e.message : e);
+      // Fallback to a safe full read for this table so one targeted query failure does not break the page.
+      try { return await Store.safe(table); } catch (e2) {
+        console.warn('[assessment_view] fallback fetch failed for', table, e2 && e2.message ? e2.message : e2);
+        return [];
+      }
+    }
+  }
+
+  let attempts = [], answers = [], questions = [], teachers = [], categories = [];
+  try {
+    // Load base records (attempt/teacher/category context) first.
+    [attempts, teachers, categories] = await Promise.all([
+      Store.safe('assessment_attempts'), Store.safe('teachers'), Store.safe('categories')
+    ]);
+  } catch (err) {
+    console.error('[assessment_view] failed to load base records', err);
+    UI.showError(err);
+    return;
+  }
+
+  let attempt = (attempts || []).find(a => str(a.id) === id) || indexBy(attempts).get(id);
+  if (!attempt) {
+    try {
+      // Try targeted lookup without assuming id type.
+      let byId = null;
+      if (isNumericId(id)) {
+        byId = await supabaseClient.from('assessment_attempts').select('*').eq('id', Number(id)).maybeSingle();
+        if (byId && byId.error) byId = await supabaseClient.from('assessment_attempts').select('*').eq('id', id).maybeSingle();
+      } else {
+        byId = await supabaseClient.from('assessment_attempts').select('*').eq('id', id).maybeSingle();
+      }
+      if (byId && !byId.error && byId.data) {
+        attempt = byId.data;
+        attempts = [attempt].concat((attempts || []).filter(a => str(a.id) !== str(attempt.id)));
+      } else if (byId && byId.error) {
+        console.warn('[assessment_view] could not load attempt by id', byId.error);
+      }
+    } catch (e) { console.warn('[assessment_view] attempt lookup failed', e); }
+  }
+  if (!attempt) {
+    UI.flashSet('error', 'Assessment response not found.');
+    location.href = 'assessments.html';
+    return;
+  }
+
+  // Resolve teacher (by id first, then by attempt context if available). No hardcoded IDs.
+  let teacher = indexBy(teachers).get(str(attempt.teacher_id));
+  if (!teacher && attempt.teacher_id != null) {
+    const tidStr = str(attempt.teacher_id);
+    const tidNum = toNumericId(attempt.teacher_id);
+    try {
+      let tRes = null;
+      if (tidNum != null) tRes = await supabaseClient.from('teachers').select('*').eq('id', tidNum).maybeSingle();
+      if (!tRes || tRes.error || !tRes.data) tRes = await supabaseClient.from('teachers').select('*').eq('id', tidStr).maybeSingle();
+      if (tRes && !tRes.error && tRes.data) {
+        teacher = tRes.data;
+        teachers = [teacher].concat((teachers || []).filter(t => str(t.id) !== str(teacher.id)));
+      } else if (tRes && tRes.error) {
+        console.warn('[assessment_view] could not load teacher', tRes.error);
+      }
+    } catch (e) { console.warn('[assessment_view] teacher lookup failed', e); }
+  }
+  if (!teacher && attempt.teacher_email) {
+    const aEmail = str(attempt.teacher_email).toLowerCase();
+    teacher = (teachers || []).find(t => str(t && t.email).toLowerCase() === aEmail) || null;
+  }
+
+  // Resolve category using existing categories table (supports attempt.category_id as numeric id or text slug).
+  const attemptCatRaw = attempt.category_id;
+  const attemptCatKey = str(attemptCatRaw);
+  let categoryByAny = null;
+  if (attemptCatKey) {
+    categoryByAny = indexBy(categories).get(attemptCatKey)
+      || (categories || []).find(c => str(c && c.id) === attemptCatKey || str(c && c.slug) === attemptCatKey)
+      || null;
+  }
+
+  // Build safe keys for in-memory matching across id/slug forms.
+  const categoryKeys = keyset(attemptCatKey);
+  const matchingCategories = (categories || []).filter(c => {
+    const cid = str(c && c.id), cslug = str(c && c.slug);
+    return (attemptCatKey && (cid === attemptCatKey || cslug === attemptCatKey))
+      || (categoryByAny && (cid === str(categoryByAny.id) || cslug === str(categoryByAny.slug)));
+  });
+  matchingCategories.forEach(c => { categoryKeys.add(str(c.id)); categoryKeys.add(str(c.slug)); });
+  if (categoryByAny) { categoryKeys.add(str(categoryByAny.id)); categoryKeys.add(str(categoryByAny.slug)); }
+
+  // Resolve ONLY numeric category IDs for BIGINT category_id queries (never send slugs like "braille").
+  const numericCategoryIds = uniqVals((() => {
+    const vals = [];
+    const pushNum = (v) => { const n = toNumericId(v); if (n != null) vals.push(n); };
+    pushNum(attemptCatRaw);
+    if (categoryByAny) pushNum(categoryByAny.id);
+    matchingCategories.forEach(c => pushNum(c && c.id));
+    return vals;
+  })());
+
+  const categoryTitle = str(categoryByAny && categoryByAny.title)
+    || str(matchingCategories[0] && matchingCategories[0].title)
+    || attemptCatKey
+    || 'General';
+
+  // Load attempts/questions/answers for this attempt/category with safe, dynamic queries.
+  try {
+    const myAttemptIds = uniqVals([
+      attempt.id,
+      toNumericId(attempt.id),
+      id,
+      toNumericId(id),
+      str(attempt.id)
+    ]);
+
+    // Fetch same-category attempts using ONLY valid numeric IDs when querying BIGINT category_id.
+    let attemptsCat = [];
+    if (numericCategoryIds.length) {
+      attemptsCat = await fetchAllRows('assessment_attempts', 'category_id', numericCategoryIds);
+    } else if (attemptCatKey) {
+      // Category is slug-only (no numeric id resolved). Do not query bigint column with slug;
+      // reuse already loaded attempts and match by resolved keys in memory.
+      attemptsCat = (Array.isArray(attempts) ? attempts : []).filter(a => {
+        const aKeys = keyset(a && a.category_id);
+        return hasAny(aKeys, categoryKeys);
+      });
+    }
+
+    const [questionsAll, answersMine] = await Promise.all([
+      fetchAllRows('assessment_questions', null, null),
+      fetchAllRows('assessment_answers', 'attempt_id', myAttemptIds)
+    ]);
+
+    // Merge attempts: include this attempt + same-category attempts (by resolved keys/id).
+    const aMap = new Map((attempts || []).map(a => [str(a && a.id), a]));
+    aMap.set(str(attempt.id), attempt);
+    (Array.isArray(attemptsCat) ? attemptsCat : []).forEach(a => { if (a) aMap.set(str(a.id), a); });
+    attempts = Array.from(aMap.values());
+    questions = Array.isArray(questionsAll) ? questionsAll : [];
+    answers = Array.isArray(answersMine) ? answersMine : [];
+  } catch (err) {
+    console.warn('[assessment_view] failed to load assessment detail data', err);
+  }
+
+  // Determine all attempts in this category (from actual resolved category identity).
+  const categoryAttempts = (attempts || []).filter(a => {
+    if (!a) return false;
+    if (str(a.id) === str(attempt.id)) return true;
+    const aKeys = keyset(a.category_id);
+    return hasAny(aKeys, categoryKeys);
+  });
+  if (!categoryAttempts.some(a => str(a.id) === str(attempt.id))) categoryAttempts.unshift(attempt);
+  const categoryAttemptIds = Array.from(new Set(categoryAttempts.map(a => str(a && a.id)).filter(Boolean)));
+
+  // Ensure we also have answers for all attempts in this category (for Survey/Per-Question aggregates).
+  try {
+    const have = new Set((answers || []).map(a => str(a && a.attempt_id)));
+    const missing = categoryAttemptIds.filter(aid => !have.has(str(aid)) && str(aid) !== str(id) && str(aid) !== str(attempt.id));
+    if (missing.length) {
+      const more = await fetchAllRows('assessment_answers', 'attempt_id', uniqVals(missing.concat([attempt.id, id])));
+      const byId = new Map();
+      (answers || []).forEach(a => {
+        const k = str(a && a.id) + '|' + str(a && a.attempt_id) + '|' + str(a && a.question_id) + '|' + str(a && a.question_code) + '|' + str(a && a.answer_value);
+        byId.set(k, a);
+      });
+      (more || []).forEach(a => {
+        const k = str(a && a.id) + '|' + str(a && a.attempt_id) + '|' + str(a && a.question_id) + '|' + str(a && a.question_code) + '|' + str(a && a.answer_value);
+        byId.set(k, a);
+      });
+      answers = Array.from(byId.values());
+    }
+  } catch (e) {
+    console.warn('[assessment_view] could not load category answers', e && e.message ? e.message : e);
+  }
+
+  // Question lookups (support bigint id, text id, and text code like braille_yn2).
+  const questionByCode = {};
+  const questionByAnyId = {};
+  (questions || []).forEach(q => {
+    if (!q) return;
+    if (q.code != null) questionByCode[str(q.code)] = q;
+    if (q.id != null) questionByAnyId[str(q.id)] = q;
+  });
+  function resolveQuestion(a) {
+    if (!a) return null;
+    if (a.question_id != null) {
+      const raw = str(a.question_id);
+      if (questionByAnyId[raw]) return questionByAnyId[raw];
+      if (questionByCode[raw]) return questionByCode[raw];
+    }
+    if (a.question_code != null) {
+      const code = str(a.question_code);
+      if (questionByCode[code]) return questionByCode[code];
+      if (questionByAnyId[code]) return questionByAnyId[code];
+    }
+    return null;
+  }
+
+  // Answers submitted for THIS attempt (actual saved rows only).
+  const myAnswers = (answers || []).filter(a => str(a && a.attempt_id) === str(attempt.id) || str(a && a.attempt_id) === id);
+
+  // All questions for this category, in assessment order. Fallback: resolve from this attempt's answers.
+  let catQuestions = (questions || []).filter(q => {
+    const qKeys = keyset(q && q.category_id);
+    return hasAny(qKeys, categoryKeys);
+  }).sort((a, b) => (Number(a.order_num) || 0) - (Number(b.order_num) || 0));
+
+  if (!catQuestions.length && myAnswers.length) {
+    const seen = new Set();
+    catQuestions = myAnswers.map(resolveQuestion).filter(q => {
+      if (!q) return false;
+      const k = str(q.id != null ? q.id : q.code);
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }).sort((a, b) => (Number(a.order_num) || 0) - (Number(b.order_num) || 0));
+  }
+
+  // Index this attempt's answers by question id/code.
+  const myAnswerByKey = {};
+  myAnswers.forEach(a => {
+    const q = resolveQuestion(a);
+    const keys = [];
+    if (q) { if (q.id != null) keys.push(str(q.id)); if (q.code != null) keys.push(str(q.code)); }
+    if (a && a.question_id != null) keys.push(str(a.question_id));
+    if (a && a.question_code != null) keys.push(str(a.question_code));
+    keys.forEach(k => { if (k && !myAnswerByKey[k]) myAnswerByKey[k] = a; });
+  });
+
+  function findMyAnswer(q) {
+    if (!q) return null;
+    const candidates = [];
+    if (q.id != null) candidates.push(str(q.id));
+    if (q.code != null) candidates.push(str(q.code));
+    for (let i = 0; i < candidates.length; i++) {
+      const a = myAnswerByKey[candidates[i]];
+      if (a) return a;
+    }
+    return null;
+  }
+
+  // Aggregate Survey/Per-Question results across ALL respondents in this category from actual saved answers.
+  let aggYes = 0, aggNo = 0;
+  const aggRatings = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  const qYesNo = {};   // question key -> { yes, no }
+  const qRating = {};  // question key -> { 1..5 }
+  const categoryAnswers = (answers || []).filter(a => categoryAttemptIds.includes(str(a && a.attempt_id)));
+
+  function qKeyOf(q) { return str(q && q.id != null ? q.id : (q && q.code)); }
+
+  categoryAnswers.forEach(a => {
+    const q = resolveQuestion(a);
+    if (!q) return;
+    const key = qKeyOf(q);
+    if (!key) return;
+    const type = str(q.type).toLowerCase();
+    const valNorm = normAns(a.answer_value);
+    if (type === 'yesno') {
+      if (valNorm === 'yes') aggYes++; else if (valNorm === 'no') aggNo++; else return;
+      if (!qYesNo[key]) qYesNo[key] = { yes: 0, no: 0 };
+      if (valNorm === 'yes') qYesNo[key].yes++; else qYesNo[key].no++;
+    } else {
+      const v = Number(valNorm);
+      if (!(v >= 1 && v <= 5)) return;
+      const vi = Math.round(v);
+      if (aggRatings[vi] !== undefined) aggRatings[vi]++;
+      if (!qRating[key]) qRating[key] = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+      if (qRating[key][vi] !== undefined) qRating[key][vi]++;
+    }
+  });
+
+  const ynTotal = aggYes + aggNo;
+  const scTotal = Object.values(aggRatings).reduce((a, b) => a + b, 0);
+  const labels = { 1: 'Not confident', 2: 'Slightly confident', 3: 'Moderately confident', 4: 'Confident', 5: 'Very confident' };
+  const ratingColors = { 1: '#EF4444', 2: '#F59E0B', 3: '#FACC15', 4: '#3B82F6', 5: '#10B981' };
+
+  // ---- Chart helpers ----
+  function pieChart(slices, size) {
+    size = size || 170;
+    const total = slices.reduce((a, s) => a + (Number(s.value) || 0), 0);
+    let cum = 0;
+    const gradParts = [], lbls = [];
+    if (total > 0) {
+      slices.forEach(s => {
+        const pct = ((Number(s.value) || 0) / total) * 100;
+        if (pct <= 0) return;
+        const startPct = cum, endPct = cum + pct;
+        gradParts.push(`${s.color} ${startPct}% ${endPct}%`);
+        const midPct = (startPct + endPct) / 2;
+        const angle = (midPct / 100) * 360 - 90;
+        const rad = angle * Math.PI / 180;
+        const r = size * 0.32;
+        const x = size / 2 + r * Math.cos(rad), y = size / 2 + r * Math.sin(rad);
+        if (pct >= 4) lbls.push(`<div style="position:absolute;left:${x}px;top:${y}px;transform:translate(-50%,-50%);background:rgba(15,23,42,.85);color:#fff;font-size:.72rem;font-weight:800;padding:3px 7px;border-radius:6px;white-space:nowrap;pointer-events:none">${Math.round(pct)}%</div>`);
+        cum = endPct;
+      });
+    }
+    const gradient = gradParts.length ? gradParts.join(',') : 'var(--border) 0% 100%';
+    return `<div style="position:relative;width:${size}px;height:${size}px;flex-shrink:0"><div style="width:100%;height:100%;border-radius:50%;background:conic-gradient(${gradient});box-shadow:0 4px 14px rgba(0,0,0,.15)"></div>${lbls.join('')}</div>`;
+  }
+  function pieLegend(slices) {
+    const total = slices.reduce((a, s) => a + (Number(s.value) || 0), 0) || 1;
+    return `<div style="display:flex;flex-direction:column;gap:10px;justify-content:center">${slices.map(s => {
+      const pct = Math.round(((Number(s.value) || 0) / total) * 100);
+      return `<div style="display:flex;align-items:center;gap:8px;font-size:.86rem;white-space:nowrap"><span style="width:13px;height:13px;border-radius:4px;background:${s.color};flex-shrink:0"></span><span style="color:var(--text);font-weight:700">${s.label}</span><span style="color:var(--muted);margin-left:6px">${pct}% (${Number(s.value) || 0})</span></div>`;
+    }).join('')}</div>`;
+  }
+  function barRow(label, pct, color, labelWidth, count, total) {
+    const cTxt = (typeof count === 'number' && typeof total === 'number') ? ` <span style="color:var(--muted);font-weight:500">(${count}/${total})</span>` : '';
+    return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px"><span style="width:${labelWidth || 36}px;font-size:.76rem;color:var(--muted);flex-shrink:0">${label}</span><div style="flex:1;background:var(--border);border-radius:99px;height:9px;overflow:hidden"><div style="width:${pct}%;height:100%;background:${color};transition:width .4s"></div></div><span style="width:90px;font-size:.76rem;font-weight:700;text-align:right;flex-shrink:0">${pct}%${cTxt}</span></div>`;
+  }
+
+  // Individual response context (correct teacher/category/date for selected attempt).
+  const teacherName = str(teacher && teacher.name) || str(attempt.teacher_name) || str(attempt.name) || '—';
+  const teacherEmail = str(teacher && teacher.email) || str(attempt.teacher_email) || str(attempt.email) || '—';
+  const scoreText = attempt.percentage != null ? attempt.percentage + '%' : '—';
+  const completedText = UI.fmtDateTime(attempt.taken_at || attempt.completed_at || attempt.created_at);
+
+  // Unique respondents (teachers) among category attempts (from actual data).
+  const uniqueRespondents = new Set(categoryAttempts.map(a => str(a && a.teacher_id)).filter(Boolean)).size;
+
+  // Optional debug context (actual resolved data, not fake) to aid verification in console.
+  console.info('[assessment_view] resolved', {
+    attemptId: str(attempt.id),
+    attemptCategoryId: str(attempt.category_id),
+    resolvedNumericCategoryIds: numericCategoryIds,
+    categoryTitle,
+    categoryAttemptCount: categoryAttempts.length,
+    myAnswerCount: myAnswers.length,
+    categoryAnswerCount: categoryAnswers.length,
+    questionCount: catQuestions.length
+  });
+
+  document.getElementById('content').innerHTML = `
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-clipboard-check"></i> ${UI.escapeHtml(teacherName)} - ${UI.escapeHtml(categoryTitle)}</h2></div>
+      <div class="grid-3">
+        <div><strong>Teacher:</strong><br>${UI.escapeHtml(teacherName)}</div>
+        <div><strong>Email:</strong><br>${UI.escapeHtml(teacherEmail)}</div>
+        <div><strong>Score:</strong><br>${UI.escapeHtml(String(scoreText))}</div>
+        <div><strong>Completed:</strong><br>${UI.escapeHtml(String(completedText || '-'))}</div>
+        <div><strong>Attempt ID:</strong><br>${UI.escapeHtml(String(attempt.id))}</div>
+        <div><strong>Saved Answers:</strong><br>${myAnswers.length}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-list-ol"></i> Individual Responses</h2></div>
+      ${catQuestions.length ? `<table>
+        <tr><th>#</th><th>Question</th><th>Answer</th></tr>
+        ${catQuestions.map((q, i) => {
+          const a = findMyAnswer(q);
+          const val = a ? a.answer_value : null;
+          const valNorm = normAns(val);
+          if (str(q.type).toLowerCase() === 'yesno') {
+            return `<tr>
+              <td>${i + 1}</td>
+              <td>${UI.escapeHtml(q.question || q.code || str(q.id))}</td>
+              <td>${valNorm === 'yes'
+                ? `<span class="badge badge-green">Yes</span>`
+                : valNorm === 'no'
+                  ? `<span class="badge badge-red">No</span>`
+                  : (val != null && String(val) !== '' ? `<span class="badge">${UI.escapeHtml(String(val))}</span>` : `<span class="mini-note">-</span>`)}</td>
+            </tr>`;
+          }
+          const num = (val != null && String(val) !== '' && !Number.isNaN(Number(val))) ? Number(val) : null;
+          return `<tr>
+            <td>${i + 1}</td>
+            <td>${UI.escapeHtml(q.question || q.code || str(q.id))}</td>
+            <td>${num != null
+              ? `<span class="badge badge-blue">${UI.escapeHtml(String(Math.round(num)))} / 5</span>`
+              : (val != null && String(val) !== '' ? `<span class="badge">${UI.escapeHtml(String(val))}</span>` : `<span class="mini-note">-</span>`)}</td>
+          </tr>`;
+        }).join('')}
+      </table>` : (myAnswers.length
+        ? `<div class="empty-state">Saved answers exist for this attempt (${myAnswers.length}), but question details could not be matched. Verify that assessment questions for this category are available in the existing data.</div>`
+        : `<div class="empty-state">No individual answers were saved for this attempt in assessment_answers. (Score may exist on the attempt record, but per-question answer rows are missing or not readable.)</div>`)}
+    </div>
+
+    ${categoryKeys.size ? `
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-chart-pie"></i> Survey Results — All Respondents (${UI.escapeHtml(categoryTitle)})</h2></div>
+      <p class="mini-note">Totaled across all Yes/No answers in this category</p>
+      <div style="display:flex;align-items:center;gap:24px;flex-wrap:wrap;margin-bottom:22px">
+        ${pieChart([{label:'Yes',value:aggYes,color:'#10B981'},{label:'No',value:aggNo,color:'#EF4444'}],170)}
+        ${pieLegend([{label:'Yes',value:aggYes,color:'#10B981'},{label:'No',value:aggNo,color:'#EF4444'}])}
+      </div>
+      <p class="mini-note">Totaled across all confidence-rating answers</p>
+      <div style="display:flex;align-items:center;gap:24px;flex-wrap:wrap;margin-bottom:22px">
+        ${pieChart([1,2,3,4,5].map(n => ({label:labels[n],value:aggRatings[n],color:ratingColors[n]})),170)}
+        ${pieLegend([1,2,3,4,5].map(n => ({label:labels[n],value:aggRatings[n],color:ratingColors[n]})))}
+      </div>
+      <p class="mini-note">Based on ${categoryAttempts.length} attempt(s) from ${uniqueRespondents} respondent(s) in this category. Yes/No answers: ${ynTotal}. Confidence-rating answers: ${scTotal}. (Category answer rows read: ${categoryAnswers.length})</p>
+    </div>` : ''}
+
+    ${categoryKeys.size && catQuestions.length ? `
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-list-ol"></i> Per-Question Results</h2></div>
+      ${catQuestions.map(q => {
+        const key = qKeyOf(q);
+        if (str(q.type).toLowerCase() === 'yesno') {
+          const c = qYesNo[key] || { yes: 0, no: 0 };
+          const sum = c.yes + c.no;
+          const denom = sum || 1;
+          const yPct = Math.round((c.yes / denom) * 100);
+          const nPct = sum ? (100 - yPct) : 0;
+          return `<div style="margin-bottom:14px"><div style="font-size:.82rem;font-weight:700;margin-bottom:4px">${UI.escapeHtml(q.question || q.code || str(q.id))}</div>${barRow('Yes', yPct, '#10B981', 36, c.yes, sum)}${barRow('No', nPct, '#EF4444', 36, c.no, sum)}${sum === 0 ? '<div class="mini-note">No responses recorded for this question yet.</div>' : ''}</div>`;
+        }
+        const c = qRating[key] || { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+        const sum = [1,2,3,4,5].map(n => c[n]).reduce((a,b) => a+b, 0);
+        const denom = sum || 1;
+        return `<div style="margin-bottom:14px"><div style="font-size:.82rem;font-weight:700;margin-bottom:4px">${UI.escapeHtml(q.question || q.code || str(q.id))}</div>${[1,2,3,4,5].map(n => barRow(labels[n], Math.round((c[n]/denom)*100), ratingColors[n], 150, c[n], sum)).join('')}${sum === 0 ? '<div class="mini-note">No responses recorded for this question yet.</div>' : ''}</div>`;
+      }).join('')}
+    </div>` : ''}
+  `;
+})();
+</script>
+</body>
+</html>
+
+

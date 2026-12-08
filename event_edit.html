@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit Live Event — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <a href="live_events.html" class="btn btn-outline btn-sm" style="margin-bottom:16px"><i class="fa-solid fa-arrow-left"></i> Back to Live Events</a>
+    <div id="flash"></div>
+    <div class="topbar"><div><h1 id="heading">Create Live Event</h1></div></div>
+
+    <div class="card">
+      <form id="eventForm">
+        <div class="grid-2">
+          <div class="form-group"><label>Event Title</label><input type="text" id="title" required></div>
+          <div class="form-group"><label>Category</label>
+            <select id="category">
+              <option value="Seminar">Seminar</option>
+              <option value="Workshop">Workshop</option>
+              <option value="Webinar">Webinar</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group"><label>Description</label><textarea id="description" rows="3"></textarea></div>
+        <div class="grid-2">
+          <div class="form-group"><label>Speaker / Facilitator</label><input type="text" id="speaker"></div>
+          <div class="form-group"><label>Speaker Bio</label><input type="text" id="speaker_bio"></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Date</label><input type="date" id="event_date" required></div>
+          <div class="form-group"><label>Time (e.g. 9:00 AM – 12:00 PM)</label><input type="text" id="event_time"></div>
+          <div class="form-group"><label>Duration</label><input type="text" id="duration" placeholder="3 hours"></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Venue / Platform</label><input type="text" id="venue" value="Zoom"></div>
+          <div class="form-group"><label>Meeting Link</label><input type="text" id="meeting_link" placeholder="https://zoom.us/j/..."></div>
+          <div class="form-group"><label>Capacity (seats)</label><input type="number" id="capacity" value="40" min="1"></div>
+        </div>
+        <div class="form-group"><label>Materials — one per line, format: Label | https://link</label><textarea id="materials" rows="3"></textarea></div>
+        <button class="btn btn-primary" type="submit" id="submitBtn"><i class="fa-solid fa-save"></i> Create Event</button>
+      </form>
+    </div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('live_events');
+
+  function parseMaterialLines(text) {
+    return (text || '').split('\n').map(l => l.trim()).filter(Boolean).map(line => {
+      const idx = line.indexOf('|');
+      if (idx === -1) return { label: line, link: '#' };
+      return { label: line.slice(0, idx).trim(), link: line.slice(idx + 1).trim() || '#' };
+    });
+  }
+  function materialsToText(list) { return (list || []).map(m => `${m.label} | ${m.link}`).join('\n'); }
+
+  const idParam = new URLSearchParams(location.search).get('id');
+  const id = idParam ? (isNaN(Number(idParam)) ? idParam : Number(idParam)) : 0;
+  let event = null;
+  if (id) {
+    try { event = indexBy(await Store.all('live_events')).get(String(id)) || null; }
+    catch (err) { UI.showError(err); return; }
+    if (!event) {
+      // Fallback: try direct fetch by id
+      try {
+        const { data, error } = await supabaseClient.from('live_events').select('*').eq('id', id).maybeSingle();
+        if (!error && data) event = data;
+      } catch (e) {}
+    }
+    if (!event) {
+      UI.flashSet('error', 'Event not found.');
+      location.href = 'live_events.html';
+      return;
+    }
+  }
+
+  if (event) {
+    document.getElementById('heading').textContent = 'Edit Live Event';
+    document.getElementById('submitBtn').innerHTML = '<i class="fa-solid fa-save"></i> Save Changes';
+    document.getElementById('title').value = event.title;
+    document.getElementById('category').value = event.category;
+    document.getElementById('description').value = event.description || '';
+    document.getElementById('speaker').value = event.speaker || '';
+    document.getElementById('speaker_bio').value = event.speaker_bio || '';
+    document.getElementById('event_date').value = event.event_date;
+    document.getElementById('event_time').value = event.event_time || '';
+    document.getElementById('duration').value = event.duration || '';
+    document.getElementById('venue').value = event.venue || 'Zoom';
+    document.getElementById('meeting_link').value = event.meeting_link || '';
+    document.getElementById('capacity').value = event.capacity || 40;
+    document.getElementById('materials').value = materialsToText(event.materials);
+  }
+
+  document.getElementById('eventForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const title = document.getElementById('title').value.trim();
+    const eventDate = document.getElementById('event_date').value;
+    if (!title || !eventDate) { UI.flashSet('error', 'Please provide at least a title and date.'); location.reload(); return; }
+    const fields = {
+      title,
+      category: document.getElementById('category').value,
+      description: document.getElementById('description').value.trim(),
+      speaker: document.getElementById('speaker').value.trim(),
+      speaker_bio: document.getElementById('speaker_bio').value.trim(),
+      event_date: eventDate,
+      event_time: document.getElementById('event_time').value.trim(),
+      duration: document.getElementById('duration').value.trim(),
+      venue: document.getElementById('venue').value.trim(),
+      meeting_link: document.getElementById('meeting_link').value.trim(),
+      capacity: Number(document.getElementById('capacity').value) || 1,
+      materials: parseMaterialLines(document.getElementById('materials').value),
+    };
+    try {
+      if (event) {
+        const eventId = event.id;
+        const { error } = await supabaseClient.from('live_events').update(fields).eq('id', eventId);
+        if (error) throw error;
+        UI.flashSet('success', 'Event updated successfully.');
+      } else {
+        const { error } = await supabaseClient.from('live_events').insert(Object.assign({ created_at: new Date().toISOString() }, fields));
+        if (error) throw error;
+        UI.flashSet('success', 'Live event created successfully.');
+      }
+      location.href = 'live_events.html';
+    } catch (err) { UI.showError(err); }
+  });
+})();
+</script>
+</body>
+</html>

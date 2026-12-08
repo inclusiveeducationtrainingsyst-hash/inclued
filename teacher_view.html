@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teacher Progress — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <a href="teachers.html" class="btn btn-outline btn-sm" style="margin-bottom:16px"><i class="fa-solid fa-arrow-left"></i> Back to Teachers</a>
+    <div id="flash"></div>
+    <div id="content"></div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('teachers');
+
+  const id = Number(new URLSearchParams(location.search).get('id') || 0);
+
+  let teacher, categories, modules, moduleProgress, quizAttempts, enrollments, assessments, certs, liveEvents, eventRegs;
+  try {
+    [categories, modules, moduleProgress, quizAttempts, enrollments, assessments, certs, liveEvents, eventRegs] = await Promise.all([
+      Store.safe('categories'), Store.safe('modules'), Store.safe('teacher_module_progress'), Store.safe('teacher_quiz_attempts'),
+      Store.safe('teacher_enrollments'), Store.safe('assessment_attempts'), Store.safe('certificates'),
+      Store.safe('live_events'), Store.safe('event_registrations')
+    ]);
+    const teachers = await Store.safe('teachers');
+    teacher = indexBy(teachers).get(String(id));
+  } catch (err) { UI.showError(err); return; }
+
+  // ---- REALTIME SUBSCRIPTION ----
+  let realtimeChannel = null;
+  function subscribeToTeacherChanges(){
+    if (!window.supabaseClient) return;
+    try {
+      if(realtimeChannel) supabaseClient.removeChannel(realtimeChannel);
+      realtimeChannel = supabaseClient
+        .channel('teacher-' + id + '-changes')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_enrollments', filter: 'teacher_id=eq.' + id }, () => location.reload())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_module_progress', filter: 'teacher_id=eq.' + id }, () => location.reload())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'assessment_attempts', filter: 'teacher_id=eq.' + id }, () => location.reload())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'assessment_answers' }, () => location.reload())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'event_registrations', filter: 'teacher_id=eq.' + id }, () => location.reload())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'certificates', filter: 'teacher_id=eq.' + id }, () => location.reload())
+        .subscribe();
+    } catch (e) { console.warn('[IncluEd realtime] subscribe failed:', e); }
+  }
+  subscribeToTeacherChanges();
+  let pollTimer = setInterval(() => location.reload(), 30000);
+  window.addEventListener('beforeunload', () => { if(pollTimer) clearInterval(pollTimer); });
+
+  // RPC fallback for live event registrations (SECURITY DEFINER read)
+  if (!eventRegs.length && window.supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient.rpc('list_live_event_registrations', { p_teacher_id: id });
+      if (!error && data && data.length) {
+        eventRegs = data.map(r => ({
+          id: r.registration_id,
+          teacher_id: id,
+          event_id: r.event_id,
+          registered_at: r.registered_at,
+          attended: r.attended,
+          certified: r.certified
+        }));
+        const known = new Set(liveEvents.map(e => String(e.id)));
+        data.forEach(r => {
+          if (!known.has(String(r.event_id))) {
+            liveEvents.push({ id: r.event_id, slug: r.event_slug, title: r.event_title, event_date: r.event_date, event_time: r.event_time });
+          }
+        });
+      }
+    } catch (e) { console.warn('[IncluEd sync] live event fallback failed:', e); }
+  }
+
+  // RPC fallback for certificates
+  if (!certs.length && window.supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient.rpc('list_certificates', { p_teacher_id: id });
+      if (!error && data && data.length) {
+        certs = data.map(r => ({
+          id: r.id,
+          teacher_id: id,
+          category_id: r.category_slug || r.category_id || null,
+          event_id: r.event_id || null,
+          type: r.cert_type || r.type || 'seminar',
+          score: r.score,
+          issued_at: r.issued_at
+        }));
+      }
+    } catch (e) { /* optional */ }
+  }
+
+  if (!teacher) {
+    UI.flashSet('error', 'Teacher not found (id=' + id + ').');
+    location.href = 'teachers.html';
+    return;
+  }
+
+  // Indexes keyed by string for type-safe lookups
+  const catById = indexBy(categories);
+  const catBySlug = new Map((categories || []).map(c => [String(c.slug || c.id), c]));
+  const moduleById = indexBy(modules);
+  const eventById = indexBy(liveEvents);
+
+  // Robust category title resolver: handles numeric id, text slug, or missing catalog
+  function catTitle(categoryId) {
+    if (!categoryId && categoryId !== 0) return '—';
+    const key = String(categoryId);
+    const cat = catById.get(key) || catBySlug.get(key);
+    if (cat && cat.title) return cat.title;
+    // Fallback: prettify slug (e.g. "learningdisability" -> "Learningdisability")
+    if (/^[a-z0-9_-]+$/i.test(key) && isNaN(Number(key))) {
+      return key.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+    }
+    return key;
+  }
+
+  function resolveCatKey(categoryId) {
+    const key = String(categoryId);
+    const cat = catById.get(key) || catBySlug.get(key);
+    return cat ? String(cat.slug || cat.id) : key;
+  }
+
+  const MAX_MODULES = 3;
+
+  // Build canonical 3-module list for a seminar. Handles both text-slug and numeric-id schemas.
+  function canonicalModules(categoryId) {
+    const rawKey = String(categoryId);
+    const slugKey = resolveCatKey(categoryId);
+    const byOrder = new Map();
+    const candidates = (modules || []).filter(m => {
+      const mc = String(m.category_id);
+      return mc === rawKey || mc === slugKey || mc === String(slugKey);
+    });
+    candidates.forEach(m => {
+      const n = Number(m.order_num);
+      if (!isFinite(n) || n < 1 || n > MAX_MODULES) return;
+      const canonicalId = slugKey + '-m' + n;
+      const prev = byOrder.get(n);
+      if (!prev) { byOrder.set(n, m); return; }
+      if (String(m.id) === canonicalId && String(prev.id) !== canonicalId) byOrder.set(n, m);
+    });
+    // If no modules found in catalog, synthesize 3 placeholder modules so progress can still render
+    if (byOrder.size === 0) {
+      return [1,2,3].map(n => ({ id: slugKey + '-m' + n, category_id: slugKey, title: 'Module ' + n, order_num: n }));
+    }
+    return Array.from(byOrder.keys()).sort((a,b)=>a-b).map(n => byOrder.get(n));
+  }
+
+  const myEnrollments = filterBy(enrollments, 'teacher_id', id).map(e => {
+    const cat = catById.get(String(e.category_id)) || catBySlug.get(String(e.category_id));
+    const slugKey = resolveCatKey(e.category_id);
+    const seminarModules = canonicalModules(e.category_id);
+
+    const seminarModuleIds = new Set(seminarModules.map(m => String(m.id)));
+    // Also accept progress rows matched by category_id in case module IDs differ
+    const seminarProgress = filterBy(moduleProgress, 'teacher_id', id).filter(mp => {
+      if (seminarModuleIds.has(String(mp.module_id))) return true;
+      const mc = String(mp.category_id || '');
+      return mc === String(e.category_id) || mc === slugKey;
+    });
+
+    const completedModuleIds = new Set(
+      seminarProgress
+        .filter(mp => mp.done === true || mp.done === 'true' || mp.done === 1)
+        .map(mp => String(mp.module_id))
+    );
+
+    const moduleRows = seminarModules.map((m, mi) => {
+      const ord = Number(m.order_num);
+      const done = completedModuleIds.has(String(m.id)) ||
+        seminarProgress.some(mp => (mp.done === true || mp.done === 'true' || mp.done === 1) &&
+          String(mp.category_id || '') === slugKey && Number(mp.order_num || (String(mp.module_id).match(/-m(\d+)$/)||[])[1]) === ord);
+      return {
+        id: m.id,
+        title: m.title || ('Module ' + (mi + 1)),
+        num: (isFinite(ord) && ord >= 1 && ord <= MAX_MODULES) ? ord : (mi + 1),
+        order_num: ord,
+        done: !!done
+      };
+    });
+
+    const moduleTotal = seminarModules.length || MAX_MODULES;
+    const moduleDone = Math.min(moduleRows.filter(r => r.done).length, moduleTotal);
+
+    const attempts = filterBy(quizAttempts, 'teacher_id', id)
+      .filter(qa => String(qa.category_id) === String(e.category_id) || String(qa.category_id) === slugKey || String(qa.category_id) === String(cat ? cat.slug : ''));
+    const last = attempts.length ? attempts[attempts.length - 1] : null;
+
+    return {
+      cat, categoryId: e.category_id,
+      catTitle: catTitle(e.category_id),
+      modules: seminarModules, moduleRows, moduleTotal, moduleDone,
+      lastScore: last ? last.score : null,
+      lastPassed: last ? last.passed : 0
+    };
+  });
+
+  const myAssessments = filterBy(assessments, 'teacher_id', id)
+    .map(a => ({ ...a, category_title: catTitle(a.category_id) }))
+    .sort((a, b) => new Date(b.taken_at || 0) - new Date(a.taken_at || 0));
+
+  let myCerts = filterBy(certs, 'teacher_id', id)
+    .map(c => {
+      const catKey = c.category_id != null ? c.category_id : c.category_slug;
+      return {
+        ...c,
+        category_title: catKey != null ? catTitle(catKey) : null,
+        event_title: c.event_id ? (eventById.get(String(c.event_id)) || {}).title : (c.event_title || null)
+      };
+    })
+    .sort((a, b) => new Date(b.issued_at || 0) - new Date(a.issued_at || 0));
+
+  function certsHtml() {
+    if (!myCerts.length) {
+      return `<div class="empty-state">No certificates issued yet.</div>`;
+    }
+    return `
+    <table>
+      <tr><th>For</th><th>Type</th><th>Score</th><th>Issued</th><th></th></tr>
+      ${myCerts.map(c => {
+        const type = c.type || c.cert_type || 'seminar';
+        const label = type.charAt(0).toUpperCase() + type.slice(1);
+        const what = type === 'event' ? (c.event_title || 'Live Event') : (c.category_title || '—');
+        return `<tr>
+          <td>${UI.escapeHtml(what)}</td>
+          <td>${UI.escapeHtml(label)}</td>
+          <td>${c.score !== null && c.score !== undefined ? c.score + '%' : '—'}</td>
+          <td>${UI.fmtDate(c.issued_at)}</td>
+          <td><button class="btn btn-outline btn-sm" onclick="openCertRecord(${c.id})"><i class="fa-solid fa-eye"></i> View</button></td>
+        </tr>`;
+      }).join('')}
+    </table>`;
+  }
+
+  window.openCertRecord = function (certId) {
+    const c = myCerts.find(x => String(x.id) === String(certId));
+    if (!c) { UI.flashSet('error', 'Certificate not found.'); return; }
+    const type = c.type || c.cert_type || 'seminar';
+    const title = type === 'event' ? (c.event_title || 'Live Event') : (c.category_title || 'Training Seminar');
+    const w = window.open('', '_blank');
+    if (!w) { UI.flashSet('error', 'Please allow pop-ups to view the certificate.'); return; }
+    const name = teacher.name || '';
+    const issued = c.issued_at ? new Date(c.issued_at) : new Date();
+    const dateText = issued.toLocaleDateString('en-PH', { year: 'numeric', month: 'long', day: 'numeric' });
+    const scoreLine = (c.score !== null && c.score !== undefined)
+      ? '<p style="margin-top:8px">Assessment Score: <strong>' + UI.escapeHtml(String(c.score)) + '%</strong></p>' : '';
+    w.document.write('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Certificate - ' +
+      UI.escapeHtml(title) + '</title><link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@400;600&display=swap" rel="stylesheet"><style>' +
+      'body{margin:0;padding:40px;font-family:"DM Sans",sans-serif;background:#fffbeb}' +
+      '.cert{border:6px solid #F4B41A;max-width:700px;margin:0 auto;padding:60px;text-align:center;background:linear-gradient(135deg,#fffbeb,#fff8dc);position:relative;border-radius:16px}' +
+      '.cert:before{content:"";position:absolute;inset:12px;border:1px solid rgba(244,180,26,.4);border-radius:10px;pointer-events:none}' +
+      'h1{font-family:"Playfair Display",serif;font-size:2.2rem;color:#052649;margin-bottom:8px}' +
+      'h2{font-family:"Playfair Display",serif;font-size:1.6rem;color:#0A3D73}' +
+      'p{color:#64748b;font-size:.9rem}.seal{font-size:5rem;margin:20px 0}' +
+      '.sigs{display:flex;justify-content:space-around;margin-top:30px;border-top:1px dashed #e2c060;padding-top:20px}' +
+      '.sig{text-align:center;font-size:.78rem;color:#64748b}@media print{body{padding:0}}</style></head><body>' +
+      '<div class="cert"><p style="font-size:.7rem;font-weight:700;letter-spacing:3px;text-transform:uppercase;color:#94a3b8">CERTIFICATE OF COMPLETION</p>' +
+      '<p style="font-size:.85rem;color:#94a3b8;margin:8px 0">This certifies that</p>' +
+      '<h1>' + UI.escapeHtml(name) + '</h1>' +
+      '<p style="margin:12px 0">' + UI.escapeHtml(teacher.school || 'DepEd Philippines') + (teacher.role ? ' | ' + UI.escapeHtml(teacher.role) : '') + '</p>' +
+      '<p style="margin:12px 0">has successfully completed</p><h2>' + UI.escapeHtml(title) + '<br>Training Seminar</h2>' +
+      scoreLine + '<div class="seal">&#127941;</div>' +
+      '<p style="font-size:.75rem;color:#94a3b8">Awarded by IncluEd Inclusive Education Platform<br>' + dateText + '</p>' +
+      '<div class="sigs"><div class="sig"><div style="border-top:1px solid #94a3b8;padding-top:8px;margin-top:24px">Programme Director</div></div>' +
+      '<div class="sig"><div style="border-top:1px solid #94a3b8;padding-top:8px;margin-top:24px">' + UI.escapeHtml(name) + '</div></div></div>' +
+      '</div><script>window.onload=function(){window.print()}<\/script></body></html>');
+    w.document.close();
+  };
+
+  let certsBusy = false;
+  async function reloadCerts() {
+    const body = document.getElementById('certsBody');
+    if (!body || certsBusy || document.hidden) return;
+    certsBusy = true;
+    try {
+      let rows = filterBy(await Store.safe('certificates'), 'teacher_id', id);
+      if (!rows.length && window.supabaseClient) {
+        const { data, error } = await supabaseClient.rpc('list_certificates', { p_teacher_id: id });
+        if (!error && data && data.length) {
+          rows = data.map(r => ({
+            id: r.id, teacher_id: id,
+            category_id: r.category_slug || r.category_id || null,
+            event_id: r.event_id ?? null,
+            type: r.cert_type || r.type || 'seminar',
+            score: r.score, issued_at: r.issued_at
+          }));
+        }
+      }
+      certs = rows;
+      const evIndex2 = indexBy(liveEvents);
+      myCerts = rows.map(c => {
+        const catKey = c.category_id != null ? c.category_id : c.category_slug;
+        return { ...c, category_title: catKey != null ? catTitle(catKey) : null, event_title: c.event_id ? (evIndex2.get(String(c.event_id)) || {}).title : null };
+      }).sort((a, b) => new Date(b.issued_at || 0) - new Date(a.issued_at || 0));
+      body.innerHTML = certsHtml();
+      const stamp = document.getElementById('certsStamp');
+      if (stamp) stamp.textContent = myCerts.length + ' certificate(s) · updated ' + new Date().toLocaleTimeString();
+    } catch (e) { console.warn('[IncluEd sync] certificate refresh failed:', e); }
+    finally { certsBusy = false; }
+  }
+
+  let myEventRegs = filterBy(eventRegs, 'teacher_id', id)
+    .map(r => ({ ...r, event: eventById.get(String(r.event_id)) }))
+    .sort((a, b) => new Date(b.event?.event_date || b.registered_at || 0) - new Date(a.event?.event_date || a.registered_at || 0));
+
+  function eventRegsHtml() {
+    if (!myEventRegs.length) {
+      return `<div class="empty-state">No live event registrations.</div>`;
+    }
+    return `
+    <table>
+      <tr><th>Event</th><th>Date</th><th>Registered</th><th>Status</th><th>Attended</th><th>Certified</th><th></th></tr>
+      ${myEventRegs.map(r => {
+        const attended = !!r.attended, certified = !!r.certified;
+        const status = certified ? 'Certified' : attended ? 'Attended' : 'Registered';
+        const statusColor = certified ? '#10B981' : attended ? '#F59E0B' : '#2563EB';
+        return `<tr>
+          <td>${UI.escapeHtml(r.event?.title || (r.event_id != null ? 'Event #' + r.event_id : '—'))}</td>
+          <td>${r.event?.event_date ? UI.fmtDate(r.event.event_date) : '—'} ${UI.escapeHtml(r.event?.event_time || '')}</td>
+          <td>${UI.fmtDate(r.registered_at)}</td>
+          <td><span class="badge" style="background:${statusColor};color:#fff">${status}</span></td>
+          <td>${attended ? '<span class="badge badge-green">Yes</span>' : '<span class="badge badge-gray">No</span>'}</td>
+          <td>${certified ? '<span class="badge badge-green">Yes</span>' : '<span class="badge badge-gray">No</span>'}</td>
+          <td><button class="btn btn-outline btn-sm" style="color:#B91C1C;border-color:#FCA5A5" onclick="removeEventReg(${r.id})"><i class="fa-solid fa-trash"></i> Remove</button></td>
+        </tr>`;
+      }).join('')}
+    </table>`;
+  }
+
+  window.removeEventReg = async function (regId) {
+    if (!confirm('Remove this live event registration?')) return;
+    try {
+      const { data, error } = await supabaseClient.rpc('unregister_live_event', { p_teacher_id: id, p_registration_id: regId });
+      if (error) throw new Error(error.message);
+      UI.flashSet(data ? 'success' : 'error', data ? 'Live event registration removed.' : 'No matching registration was found.');
+      if (data) reloadEventRegs();
+    } catch (e) {
+      UI.flashSet('error', 'Could not remove the registration: ' + e.message);
+    }
+  };
+
+  let eventRegsBusy = false;
+  async function reloadEventRegs() {
+    const body = document.getElementById('eventRegsBody');
+    if (!body || eventRegsBusy || document.hidden) return;
+    eventRegsBusy = true;
+    try {
+      let rows = filterBy(await Store.safe('event_registrations'), 'teacher_id', id);
+      if (!rows.length && window.supabaseClient) {
+        const { data, error } = await supabaseClient.rpc('list_live_event_registrations', { p_teacher_id: id });
+        if (!error && data && data.length) {
+          const known = new Set(liveEvents.map(e => String(e.id)));
+          data.forEach(r => {
+            if (!known.has(String(r.event_id))) {
+              liveEvents.push({ id: r.event_id, slug: r.event_slug, title: r.event_title, event_date: r.event_date, event_time: r.event_time });
+            }
+          });
+          rows = data.map(r => ({
+            id: r.registration_id, teacher_id: id, event_id: r.event_id,
+            registered_at: r.registered_at, attended: r.attended, certified: r.certified
+          }));
+        }
+      }
+      eventRegs = rows;
+      const evIndex = indexBy(liveEvents);
+      myEventRegs = rows.map(r => ({ ...r, event: evIndex.get(String(r.event_id)) }))
+        .sort((a, b) => new Date(b.event?.event_date || b.registered_at || 0) - new Date(a.event?.event_date || a.registered_at || 0));
+      body.innerHTML = eventRegsHtml();
+      const stamp = document.getElementById('eventRegsStamp');
+      if (stamp) stamp.textContent = myEventRegs.length + ' registration(s) · updated ' + new Date().toLocaleTimeString();
+    } catch (e) { console.warn('[IncluEd sync] live event refresh failed:', e); }
+    finally { eventRegsBusy = false; }
+  }
+
+  document.getElementById('content').innerHTML = `
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-id-badge"></i> ${UI.escapeHtml(teacher.name)}</h2></div>
+      <div class="grid-3">
+        <div><strong>Email:</strong><br>${UI.escapeHtml(teacher.email)}</div>
+        <div><strong>School:</strong><br>${UI.escapeHtml(teacher.school || '—')}</div>
+        <div><strong>Role:</strong><br>${UI.escapeHtml(teacher.role || '—')}</div>
+      </div>
+      <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <strong>Status:</strong>
+        <span id="status-badge-${id}"></span>
+        <div id="status-actions-${id}" style="margin-left:auto;display:flex;gap:6px"></div>
+      </div>
+      <p class="mini-note">Joined ${UI.fmtDate(teacher.created_at)}</p>
+    </div>
+
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-book-open"></i> Enrolled Seminars &amp; Module Progress</h2></div>
+      ${!myEnrollments.length ? '<div class="empty-state">Not enrolled in any seminar yet.</div>' : myEnrollments.map(en => {
+        const pct = en.moduleTotal > 0 ? Math.round((en.moduleDone / en.moduleTotal) * 100) : 0;
+        let status = '<span class="badge badge-blue">In Progress</span>';
+        if (en.lastPassed) status = '<span class="badge badge-green">Completed</span>';
+        else if (pct === 100 && en.moduleTotal > 0) status = '<span class="badge badge-yellow">Quiz Pending</span>';
+        return `
+      <div class="card" style="margin-bottom:14px">
+        <div class="section-head">
+          <h2><i class="fa-solid fa-book-open"></i> ${UI.escapeHtml(en.catTitle)}</h2>
+          <span class="mini-note">${en.moduleDone}/${en.moduleTotal} modules completed</span>
+        </div>
+        <table>
+          <tr><th>#</th><th>Module</th><th>Status</th></tr>
+          ${en.moduleRows.map(r => {
+            const st = r.done ? '<span class="badge badge-green">Completed</span>' : '<span class="badge badge-gray">Not Started</span>';
+            return `<tr><td>${r.num}</td><td>${UI.escapeHtml(r.title)}</td><td>${st}</td></tr>`;
+          }).join('')}
+        </table>
+        <p class="mini-note" style="margin-top:10px">
+          Quiz score: ${en.lastScore !== null ? en.lastScore + '%' : '—'} · ${status}
+        </p>
+      </div>`;
+      }).join('')}
+    </div>
+
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-tasks"></i> Training Activities &amp; Progress</h2></div>
+      <div id="training-activities-section"><div class="empty-state">Loading activity progress…</div></div>
+    </div>
+
+    <div class="card">
+      ${!myAssessments.length ? '<div class="empty-state">No assessment attempts recorded.</div>' : `
+      <table>
+        <tr><th>Category</th><th>Score</th><th>Result</th><th>Taken</th><th></th></tr>
+        ${myAssessments.map(a => {
+          const lvl = a.result_level || (a.percentage <= 40 ? 'Beginner' : a.percentage <= 70 ? 'Developing' : 'Ready');
+          const lvlColor = lvl === 'Ready' ? '#10B981' : lvl === 'Developing' ? '#F59E0B' : '#EF4444';
+          return `<tr>
+            <td>${UI.escapeHtml(a.category_title || 'General')}</td>
+            <td><strong>${a.percentage}%</strong></td>
+            <td><span class="badge" style="background:${lvlColor};color:#fff">${UI.escapeHtml(lvl)}</span></td>
+            <td>${UI.fmtDate(a.taken_at)}</td>
+            <td><a href="assessment_view.html?id=${a.id}" class="btn btn-outline btn-sm">View</a></td>
+          </tr>`;
+        }).join('')}
+      </table>`}
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2><i class="fa-solid fa-video"></i> Live Event Registrations</h2>
+        <span id="eventRegsStamp" style="color:#6B7280;font-size:.75rem"></span>
+      </div>
+      <div id="eventRegsBody">${eventRegsHtml()}</div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2><i class="fa-solid fa-certificate"></i> Certificates</h2>
+        <span id="certsStamp" style="color:#6B7280;font-size:.75rem"></span>
+      </div>
+      <div id="certsBody">${certsHtml()}</div>
+    </div>
+  `;
+
+  // ---- Teacher status management ----
+  function normStatus(s){
+    const v=(s||'').toString().trim().toLowerCase();
+    if(v==='approved'||v==='rejected'||v==='deactivated') return v;
+    return 'pending';
+  }
+  function renderTeacherStatus(){
+    const status = normStatus(teacher.status || 'pending');
+    const badgeEl = document.getElementById('status-badge-'+id);
+    const actionsEl = document.getElementById('status-actions-'+id);
+    if(!badgeEl || !actionsEl) return;
+    const labels = {'pending':'Pending Approval','approved':'Approved','rejected':'Rejected','deactivated':'Deactivated'};
+    const colors = {'pending':'#B4750A','approved':'#12805B','rejected':'#C0392E','deactivated':'#64748B'};
+    const badgeFg = (status==='deactivated'||status==='pending')?'var(--ink-muted)':'#fff';
+    badgeEl.innerHTML = '<span class="badge" style="background:'+(colors[status]||'var(--gray-tint)')+';color:'+badgeFg+';border:1px solid '+(colors[status]||'var(--border)')+';font-size:.76rem;padding:3px 10px;border-radius:999px;font-weight:600">'+UI.escapeHtml(labels[status]||status)+'</span>';
+    actionsEl.innerHTML = '';
+    function addBtn(label, cls, onclick){
+      const b = document.createElement('button');
+      b.className = 'btn btn-sm '+cls;
+      b.textContent = label;
+      b.onclick = onclick;
+      actionsEl.appendChild(b);
+    }
+    if (status === 'pending'){
+      addBtn('Approve','btn-primary',()=>approveTeacher(id, teacher.email, teacher.name));
+      addBtn('Reject','btn-red',()=>rejectTeacher(id, teacher.email, teacher.name));
+    } else if (status === 'approved'){
+      addBtn('Deactivate','btn-red',()=>deactivateTeacher(id, teacher.email, teacher.name));
+    } else if (status === 'rejected' || status === 'deactivated'){
+      addBtn('Reactivate','btn-primary',()=>reactivateTeacher(id, teacher.email, teacher.name));
+    }
+  }
+  renderTeacherStatus();
+
+  const stamp = document.getElementById('eventRegsStamp');
+  if (stamp) stamp.textContent = myEventRegs.length + ' registration(s)';
+  const cstamp = document.getElementById('certsStamp');
+  if (cstamp) cstamp.textContent = myCerts.length + ' certificate(s)';
+  // Load training activity progress
+  async function loadTrainingActivityProgress() {
+    const el = document.getElementById('training-activities-section');
+    if (!el || !supabaseClient) return;
+
+    el.innerHTML = '<div class="empty-state">Loading activities...</div>';
+
+    try {
+      const { data, error } = await supabaseClient
+        .from('teacher_training_progress')
+        .select('*')
+        .eq('teacher_id', String(id))
+        .order('completed_at', { ascending: false });
+
+      if (error) throw error;
+
+      if (!data || data.length === 0) {
+        el.innerHTML = '<div class="empty-state">No training activity progress recorded.</div>';
+        return;
+      }
+
+      const groups = {};
+      data.forEach(row => {
+        const category = row.category || 'General';
+        if (!groups[category]) groups[category] = [];
+        groups[category].push(row);
+      });
+
+      el.innerHTML = Object.entries(groups).map(([category, rows]) => {
+        const unique = new Map();
+        rows.forEach(row => {
+          const key = String(row.activity_id || row.activity_title);
+          if (!unique.has(key)) unique.set(key, row);
+        });
+        const activities = [...unique.values()];
+        const completed = activities.filter(a => String(a.status).toLowerCase() === 'completed').length;
+        const total = 3;
+        const percentage = Math.round((completed / total) * 100);
+
+        return `
+          <div class="card" style="margin-bottom:15px">
+            <div class="section-head">
+              <h3>${UI.escapeHtml(category)}</h3>
+              <span class="badge badge-green">${completed}/${total} Activities Completed</span>
+            </div>
+            <div style="background:#E5E7EB;height:9px;border-radius:20px;margin-bottom:15px">
+              <div style="width:${Math.min(percentage, 100)}%;height:100%;background:#10B981;border-radius:20px"></div>
+            </div>
+            <table>
+              <tr><th>Activity</th><th>Status</th><th>Completed At</th></tr>
+              ${activities.map(a => `
+                <tr>
+                  <td>${UI.escapeHtml(a.activity_title || a.activity_id || 'Activity')}</td>
+                  <td>${String(a.status).toLowerCase() === 'completed' ? '<span class="badge badge-green">Completed</span>' : '<span class="badge badge-gray">' + UI.escapeHtml(a.status || 'Pending') + '</span>'}</td>
+                  <td>${a.completed_at ? new Date(a.completed_at).toLocaleString() : '—'}</td>
+                </tr>
+              `).join('')}
+            </table>
+          </div>
+        `;
+      }).join('');
+
+    } catch (error) {
+      console.error('[Training Activity Progress]', error);
+      el.innerHTML = '<div class="empty-state">Could not load activities: ' + UI.escapeHtml(error.message) + '</div>';
+    }
+  }
+
+  loadTrainingActivityProgress();
+  setInterval(() => { reloadEventRegs(); reloadCerts(); }, 10000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { reloadEventRegs(); reloadCerts(); } });
+  window.addEventListener('focus', () => { reloadEventRegs(); reloadCerts(); });
+})();
+</script>
+</body>
+</html>
