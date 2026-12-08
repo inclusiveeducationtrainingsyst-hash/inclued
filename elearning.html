@@ -501,14 +501,18 @@
 /* ============ Resource URL resolver ============
    Keeps absolute Supabase Storage URLs unchanged.
    Resolves legacy relative paths to Supabase Storage public URLs.
-   Bucket is detected from the path:
-     - */modules/*      → module-pdfs bucket
-     - */activities/*   → activity-pdfs bucket
-     - */videos/*       → videos bucket
+   Bucket and folder mapping:
+     - */modules/*      → module-pdfs bucket (path kept as-is)
+     - */activities/*   → activity-pdfs bucket (path kept as-is)
+     - */videos/*       → videos bucket (path kept as-is)
      - filename contains "activity" → activity-pdfs bucket
      - filename contains "module"   → module-pdfs bucket
      - legacy .pdf (no keyword)     → module-pdfs bucket
-     - legacy video                 → videos bucket */
+     - legacy video (no folder)     → videos bucket, prepend 'video/' folder
+   Correct output examples:
+     activity-pdfs/pdfs/braille-activity1.pdf
+     module-pdfs/pdfs/braille-module1.pdf
+     videos/video/braille-video1.mp4 */
 function resolveResourceUrl(url) {
   if (!url) return null;
   var s = String(url).trim();
@@ -519,6 +523,7 @@ function resolveResourceUrl(url) {
   var lower = path.toLowerCase();
   var filename = lower.split('/').pop();
   var bucket = 'videos';
+  var videoFolder = '';
   if (/\/modules\//i.test(lower)) {
     bucket = 'module-pdfs';
   } else if (/\/activities\//i.test(lower)) {
@@ -533,8 +538,11 @@ function resolveResourceUrl(url) {
     bucket = 'module-pdfs';
   } else if (/\.(mp4|webm|ogg)$/i.test(lower)) {
     bucket = 'videos';
+    if (!/\/video\//i.test(lower)) {
+      videoFolder = 'video/';
+    }
   }
-  return SUPABASE_URL + '/storage/v1/object/public/' + bucket + '/' + path;
+  return SUPABASE_URL + '/storage/v1/object/public/' + bucket + '/' + videoFolder + path;
 }
 
   /* ============ Main render ============ */
