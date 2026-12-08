@@ -498,23 +498,26 @@
     return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
   }
 
-  /* ============ Resource URL resolver ============
-     Keeps absolute Supabase Storage URLs unchanged.
-     Resolves legacy relative paths (e.g. "pdfs/adhd-module1.pdf", "ADHD1.mp4")
-     against the verified Teacher resource base (thesis server on port 8101). */
-  function resolveResourceUrl(url) {
-    if (!url) return null;
-    var s = String(url).trim();
-    if (!s) return null;
-    if (/^https?:\/\//i.test(s)) return s;
-    var TEACHER_RESOURCE_BASE = 'http://localhost:8101';
-    var path = s.startsWith('/') ? s : '/' + s;
-    var lower = path.toLowerCase();
-    if (/\.pdf$/i.test(lower) && !/^\/pdfs\//i.test(lower)) {
-      path = '/pdfs' + path;
-    }
-    return TEACHER_RESOURCE_BASE + path;
+/* ============ Resource URL resolver ============
+   Keeps absolute Supabase Storage URLs unchanged.
+   Resolves legacy relative paths (e.g. "pdfs/adhd-module1.pdf", "ADHD1.mp4")
+   to Supabase Storage public URLs (no localhost dependency). */
+function resolveResourceUrl(url) {
+  if (!url) return null;
+  var s = String(url).trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return s;
+  var SUPABASE_URL = 'https://kkatwyyaeptyuvgwhjiw.supabase.co';
+  var path = s.startsWith('/') ? s.slice(1) : s;
+  var lower = path.toLowerCase();
+  if (/\.pdf$/i.test(lower)) {
+    return SUPABASE_URL + '/storage/v1/object/public/module-pdfs/' + path;
   }
+  if (/\.(mp4|webm|ogg)$/i.test(lower)) {
+    return SUPABASE_URL + '/storage/v1/object/public/videos/' + path;
+  }
+  return SUPABASE_URL + '/storage/v1/object/public/videos/' + path;
+}
 
   /* ============ Main render ============ */
   async function render() {
