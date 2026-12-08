@@ -505,8 +505,10 @@
      - */modules/*      → module-pdfs bucket
      - */activities/*   → activity-pdfs bucket
      - */videos/*       → videos bucket
-     - legacy .pdf      → module-pdfs bucket
-     - legacy video     → videos bucket */
+     - filename contains "activity" → activity-pdfs bucket
+     - filename contains "module"   → module-pdfs bucket
+     - legacy .pdf (no keyword)     → module-pdfs bucket
+     - legacy video                 → videos bucket */
 function resolveResourceUrl(url) {
   if (!url) return null;
   var s = String(url).trim();
@@ -515,6 +517,7 @@ function resolveResourceUrl(url) {
   var SUPABASE_URL = 'https://kkatwyyaeptyuvgwhjiw.supabase.co';
   var path = s.startsWith('/') ? s.slice(1) : s;
   var lower = path.toLowerCase();
+  var filename = lower.split('/').pop();
   var bucket = 'videos';
   if (/\/modules\//i.test(lower)) {
     bucket = 'module-pdfs';
@@ -522,6 +525,10 @@ function resolveResourceUrl(url) {
     bucket = 'activity-pdfs';
   } else if (/\/videos\//i.test(lower)) {
     bucket = 'videos';
+  } else if (filename.indexOf('activity') >= 0) {
+    bucket = 'activity-pdfs';
+  } else if (filename.indexOf('module') >= 0) {
+    bucket = 'module-pdfs';
   } else if (/\.pdf$/i.test(lower)) {
     bucket = 'module-pdfs';
   } else if (/\.(mp4|webm|ogg)$/i.test(lower)) {
