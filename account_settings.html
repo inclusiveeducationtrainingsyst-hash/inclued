@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Account Settings — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <div class="topbar">
+      <div><h1>Account Settings</h1><div class="crumb">Manage your administrator profile and password</div></div>
+    </div>
+    <div id="flash"></div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2><i class="fa-solid fa-id-card"></i> Profile Information</h2>
+        <button type="submit" form="profileForm" class="btn btn-primary btn-sm"><i class="fa-solid fa-floppy-disk"></i> Save changes</button>
+      </div>
+      <p class="mini-note">Update your personal details and photo</p>
+
+      <div class="avatar-row">
+        <div class="avatar-photo-wrap">
+          <div class="avatar-circle" id="avatarPreview"><span>?</span></div>
+          <button type="button" class="avatar-camera-btn" id="avatarCameraBtn" title="Change photo">
+            <i class="fa-solid fa-camera"></i>
+          </button>
+          <input type="file" id="avatarInput" accept="image/png, image/jpeg, image/webp" hidden>
+        </div>
+        <div>
+          <div class="avatar-name" id="avatarNamePreview">—</div>
+          <div class="avatar-role">Administrator</div>
+          <button type="button" class="avatar-change-link" id="avatarChangeLink">Change photo</button>
+        </div>
+      </div>
+
+      <form id="profileForm">
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="acctFirstName">Name</label>
+            <input type="text" id="acctFirstName" placeholder="First name" required>
+          </div>
+          <div class="form-group">
+            <label for="acctLastName">Surname</label>
+            <input type="text" id="acctLastName" placeholder="Last name" required>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="acctEmail">Email address</label>
+            <input type="email" id="acctEmail" placeholder="you@example.com" required>
+          </div>
+          <div class="form-group">
+            <label for="acctPhone">Phone number</label>
+            <input type="text" id="acctPhone" placeholder="+63 900 000 0000">
+          </div>
+        </div>
+        <span class="form-hint">Changing your email requires confirming it via a link sent to the new address.</span>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="section-head"><h2><i class="fa-solid fa-lock"></i> Change Password</h2></div>
+      <p class="mini-note">Set a new password for your account</p>
+      <form id="passwordForm">
+        <div class="form-group">
+          <label for="currentPassword">Current password</label>
+          <input type="password" id="currentPassword" placeholder="Enter current password" required>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="newPassword">New password</label>
+            <input type="password" id="newPassword" placeholder="At least 8 characters" minlength="8" required>
+          </div>
+          <div class="form-group">
+            <label for="confirmPassword">Confirm password</label>
+            <input type="password" id="confirmPassword" placeholder="Confirm new password" minlength="8" required>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary"><i class="fa-solid fa-key"></i> Update password</button>
+      </form>
+    </div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('account_settings');
+
+  const { data: { user }, error: userError } = await supabaseClient.auth.getUser();
+  if (userError || !user) { UI.showError(userError || new Error('Could not load your account.')); return; }
+
+  const firstNameInput = document.getElementById('acctFirstName');
+  const lastNameInput = document.getElementById('acctLastName');
+  const emailInput = document.getElementById('acctEmail');
+  const phoneInput = document.getElementById('acctPhone');
+  const avatarPreview = document.getElementById('avatarPreview');
+  const avatarInput = document.getElementById('avatarInput');
+  const avatarNamePreview = document.getElementById('avatarNamePreview');
+
+  const meta = user.user_metadata || {};
+
+  function renderAvatar(url, displayName) {
+    if (url) {
+      avatarPreview.innerHTML = `<img src="${url}" alt="Profile picture">`;
+    } else {
+      const initial = (displayName || user.email || '?').trim().charAt(0).toUpperCase() || '?';
+      avatarPreview.innerHTML = `<span>${UI.escapeHtml(initial)}</span>`;
+    }
+  }
+
+  function currentDisplayName() {
+    const fn = firstNameInput.value.trim();
+    const ln = lastNameInput.value.trim();
+    return (fn + ' ' + ln).trim() || user.email || 'Administrator';
+  }
+
+  firstNameInput.value = meta.first_name || '';
+  lastNameInput.value = meta.last_name || '';
+  emailInput.value = user.email || '';
+  phoneInput.value = meta.phone || '';
+  avatarNamePreview.textContent = currentDisplayName();
+
+  const AVATAR_BUCKET = 'Education';
+  const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2 MB
+  const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+  const ALLOWED_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
+  const storedAvatarPath = meta.avatar_path;
+  if (storedAvatarPath) {
+    // Signed URL: works even though this bucket's policies only grant
+    // access to 'authenticated' — a plain public URL would be blocked.
+    const { data: signed, error: signErr } = await supabaseClient.storage
+      .from(AVATAR_BUCKET)
+      .createSignedUrl(storedAvatarPath, 60 * 60 * 24 * 365); // ~1 year
+    renderAvatar(signErr ? null : signed?.signedUrl, currentDisplayName());
+  } else {
+    renderAvatar(null, currentDisplayName());
+  }
+
+  // ---- Upload / change profile picture ----
+  document.getElementById('avatarCameraBtn').addEventListener('click', () => avatarInput.click());
+  document.getElementById('avatarChangeLink').addEventListener('click', () => avatarInput.click());
+
+  avatarInput.addEventListener('change', async () => {
+    const file = avatarInput.files[0];
+    if (!file) return;
+
+    // Validate MIME type
+    if (!ALLOWED_MIME_TYPES.includes(file.type)) {
+      UI.showError(new Error('Only JPG, JPEG, PNG, and WEBP images are allowed.'));
+      avatarInput.value = '';
+      return;
+    }
+
+    // Validate file size
+    if (file.size > MAX_FILE_SIZE) {
+      UI.showError(new Error('Image must be smaller than 2 MB.'));
+      avatarInput.value = '';
+      return;
+    }
+
+    // Validate extension
+    const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
+    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+      UI.showError(new Error('Only JPG, JPEG, PNG, and WEBP images are allowed.'));
+      avatarInput.value = '';
+      return;
+    }
+
+    try {
+      const path = `avatars/${user.id}/avatar.${ext}`;
+      const { error: uploadError } = await supabaseClient.storage
+        .from(AVATAR_BUCKET)
+        .upload(path, file, { upsert: true, cacheControl: '3600' });
+      if (uploadError) throw uploadError;
+
+      const { data: signed, error: signErr } = await supabaseClient.storage
+        .from(AVATAR_BUCKET)
+        .createSignedUrl(path, 60 * 60 * 24 * 365);
+      if (signErr) throw signErr;
+
+      const { error: updateError } = await supabaseClient.auth.updateUser({
+        data: { avatar_path: path }
+      });
+      if (updateError) throw updateError;
+
+      renderAvatar(signed?.signedUrl, currentDisplayName());
+      UI.flashSet('success', 'Profile picture updated.');
+      location.reload();
+    } catch (err) { UI.showError(err); }
+  });
+
+  // ---- Edit account info (name / email / phone) ----
+  document.getElementById('profileForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const first_name = firstNameInput.value.trim();
+    const last_name = lastNameInput.value.trim();
+    const email = emailInput.value.trim();
+    const phone = phoneInput.value.trim();
+    if (!first_name || !last_name) { UI.showError(new Error('Please enter your name and surname.')); return; }
+    if (!email) { UI.showError(new Error('Please enter your email.')); return; }
+    try {
+      const payload = { data: { first_name, last_name, full_name: `${first_name} ${last_name}`, phone } };
+      if (email !== user.email) payload.email = email;
+      const { error } = await supabaseClient.auth.updateUser(payload);
+      if (error) throw error;
+      UI.flashSet('success', email !== user.email
+        ? 'Profile updated. Check your new email address to confirm the change.'
+        : 'Profile updated.');
+      location.reload();
+    } catch (err) { UI.showError(err); }
+  });
+
+  // ---- Change password (verifies current password first) ----
+  document.getElementById('passwordForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const currentPassword = document.getElementById('currentPassword').value;
+    const pw1 = document.getElementById('newPassword').value;
+    const pw2 = document.getElementById('confirmPassword').value;
+    if (!currentPassword) { UI.showError(new Error('Please enter your current password.')); return; }
+    if (pw1.length < 8) { UI.showError(new Error('New password must be at least 8 characters.')); return; }
+    if (pw1 !== pw2) { UI.showError(new Error('New passwords do not match.')); return; }
+    try {
+      // Re-authenticate with the current password before allowing a change.
+      const { error: verifyError } = await supabaseClient.auth.signInWithPassword({
+        email: user.email,
+        password: currentPassword
+      });
+      if (verifyError) { UI.showError(new Error('Current password is incorrect.')); return; }
+
+      const { error } = await supabaseClient.auth.updateUser({ password: pw1 });
+      if (error) throw error;
+      document.getElementById('passwordForm').reset();
+      UI.flashSet('success', 'Password updated successfully.');
+      location.reload();
+    } catch (err) { UI.showError(err); }
+  });
+})();
+</script>
+</body>
+</html>

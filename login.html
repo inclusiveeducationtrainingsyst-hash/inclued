@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <style>
+    .auth-card .auth-divider{ text-align:center; margin:18px 0; color:var(--ink-muted); font-size:.8rem; position:relative; }
+    .auth-card .auth-divider::before{ content:''; position:absolute; top:50%; left:0; right:0; height:1px; background:var(--border); }
+    .auth-card .auth-divider span{ background:#fff; padding:0 10px; position:relative; }
+    .btn-google{ background:#fff; color:var(--ink); border:1px solid var(--border); }
+    .btn-google:hover{ background:var(--gray-tint); }
+    .btn-google .fa-google{ color:#EA4335; }
+  </style>
+</head>
+<body data-public="true">
+<div class="auth-wrap">
+  <div class="auth-card">
+    <div class="mark"><span class="dot"></span> Login</div>
+    <p class="lead">Sign in to manage teachers, training, and events.</p>
+    <div id="flash"></div>
+    <form id="loginForm">
+      <div class="form-group">
+        <label for="email">Email</label>
+        <input type="email" id="email" name="email" required autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" required autocomplete="current-password">
+      </div>
+      <button class="btn btn-primary" type="submit"><i class="fa-solid fa-right-to-bracket"></i> Sign in</button>
+      <div class="auth-divider"><span>or</span></div>
+      <button type="button" class="btn btn-google" onclick="signInWithGoogle()"><i class="fab fa-google"></i> Continue with Google</button>
+    </form>
+    <div class="auth-hint">
+      Need an account? <a href="signup.html">Create one</a>.<br><br>
+      Data is stored in your Supabase database, not in this browser.
+    </div>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="common.js"></script>
+<script>
+async function signInWithGoogle() {
+  try {
+    const { data, error } = await supabaseClient.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: window.location.origin + '/login.html' }
+    });
+    if (error) {
+      document.getElementById('flash').innerHTML = '<div class="flash flash-error">' + UI.escapeHtml(error.message || 'Google sign-in failed.') + '</div>';
+    } else if (data && data.url) {
+      window.location.assign(data.url);
+    }
+  } catch (err) {
+    document.getElementById('flash').innerHTML = '<div class="flash flash-error">' + UI.escapeHtml((err && err.message) || 'Google sign-in failed.') + '</div>';
+  }
+}
+(async function () {
+  const session = await Auth.getSession();
+  if (session) { location.href = 'dashboard.html'; return; }
+
+  document.getElementById('loginForm').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    const email = document.getElementById('email').value.trim();
+    const password = document.getElementById('password').value;
+      const result = await Auth.login(email, password);
+      if (result.ok) {
+        if (result.session && result.session.user) { await ensureTeacherProfile(result.session.user); }
+        const params = new URLSearchParams(location.search);
+        const redirect = params.get('redirect') || 'dashboard.html';
+        location.href = redirect;
+      } else {
+      document.getElementById('flash').innerHTML = `<div class="flash flash-error">${UI.escapeHtml(result.message || 'Sign in failed.')}</div>`;
+    }
+  });
+})();
+</script>
+</body>
+</html>

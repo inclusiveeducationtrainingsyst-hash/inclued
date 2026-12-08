@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manage Category — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <a href="elearning.html" class="btn btn-outline btn-sm" style="margin-bottom:16px"><i class="fa-solid fa-arrow-left"></i> Back to E-Learning</a>
+    <div id="flash"></div>
+    <div id="content"></div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('elearning');
+
+  const catId = Number(new URLSearchParams(location.search).get('id') || 0);
+  let category;
+  try { category = indexBy(await Store.all('categories')).get(catId); }
+  catch (err) { UI.showError(err); return; }
+
+  if (!category) {
+    UI.flashSet('error', 'Training category not found.');
+    location.href = 'elearning.html';
+    return;
+  }
+
+  const params = new URLSearchParams(location.search);
+  let tab = params.get('tab') || 'modules';
+
+  function tabsHtml() {
+    const tabs = [['modules', 'Modules'], ['activities', 'Activities'], ['quiz', 'Quiz Questions'], ['teachers', 'Enrolled Teachers']];
+    return `<div class="pill-tabs">${tabs.map(([k, label]) => `<a href="category_edit.html?id=${catId}&tab=${k}" data-tab="${k}" class="${tab === k ? 'active' : ''}">${label}</a>`).join('')}</div>`;
+  }
+
+  async function renderModules() {
+    const modules = filterBy(await Store.all('modules'), 'category_id', catId).sort((a, b) => a.order_num - b.order_num);
+    return `
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-plus"></i> Add Module</h2></div>
+        <form id="addModuleForm" class="grid-2">
+          <div class="form-group" style="grid-column:1/-1"><label>Module Title</label><input type="text" id="moduleTitle" required></div>
+          <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" type="submit"><i class="fa-solid fa-plus"></i> Add</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-list"></i> Modules (${modules.length})</h2></div>
+        ${!modules.length ? '<div class="empty-state">No modules yet.</div>' : `
+        <table><tr><th>#</th><th>Title</th><th style="width:90px"></th></tr>
+          ${modules.map((m, i) => `<tr><td>${i + 1}</td><td>${UI.escapeHtml(m.title)}</td>
+            <td><button class="btn btn-red btn-sm del-module" data-id="${m.id}"><i class="fa-solid fa-trash"></i></button></td></tr>`).join('')}
+        </table>`}
+      </div>`;
+  }
+
+  async function renderActivities() {
+    const activities = filterBy(await Store.all('activities'), 'category_id', catId).sort((a, b) => a.order_num - b.order_num);
+    return `
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-plus"></i> Add Activity</h2></div>
+        <form id="addActivityForm" class="grid-2">
+          <div class="form-group" style="grid-column:1/-1"><label>Activity Title</label><input type="text" id="activityTitle" required></div>
+          <div style="display:flex;align-items:flex-end"><button class="btn btn-primary" type="submit"><i class="fa-solid fa-plus"></i> Add</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-list"></i> Activities (${activities.length})</h2></div>
+        ${!activities.length ? '<div class="empty-state">No activities yet.</div>' : `
+        <table><tr><th>#</th><th>Title</th><th style="width:90px"></th></tr>
+          ${activities.map((a, i) => `<tr><td>${i + 1}</td><td>${UI.escapeHtml(a.title)}</td>
+            <td><button class="btn btn-red btn-sm del-activity" data-id="${a.id}"><i class="fa-solid fa-trash"></i></button></td></tr>`).join('')}
+        </table>`}
+      </div>`;
+  }
+
+  async function renderQuiz() {
+    const questions = filterBy(await Store.all('quiz_questions'), 'category_id', catId);
+    return `
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-plus"></i> Add Quiz Question</h2></div>
+        <form id="addQuizForm">
+          <div class="form-group"><label>Question</label><input type="text" id="quizQuestion" required></div>
+          <div class="grid-2">
+            <div class="form-group"><label>Options (one per line, 2–4)</label><textarea id="quizOptions" rows="4" placeholder="Option A
+Option B
+Option C
+Option D" required></textarea></div>
+            <div class="form-group"><label>Correct option number (1-based)</label><input type="number" id="quizCorrect" min="1" value="1" required></div>
+          </div>
+          <button class="btn btn-primary" type="submit"><i class="fa-solid fa-plus"></i> Add Question</button>
+        </form>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-list"></i> Quiz Questions (${questions.length})</h2></div>
+        ${!questions.length ? '<div class="empty-state">No quiz questions yet.</div>' : `
+        <table><tr><th>#</th><th>Question</th><th>Options</th><th>Correct</th><th style="width:90px"></th></tr>
+          ${questions.map((q, i) => `<tr><td>${i + 1}</td><td>${UI.escapeHtml(q.question)}</td>
+            <td>${(q.options || []).map((o, idx) => `${idx + 1}. ${UI.escapeHtml(o)}`).join('<br>')}</td>
+            <td><span class="badge badge-green">${q.correct_index + 1}</span></td>
+            <td><button class="btn btn-red btn-sm del-quiz" data-id="${q.id}"><i class="fa-solid fa-trash"></i></button></td></tr>`).join('')}
+        </table>`}
+      </div>`;
+  }
+
+  async function renderTeachers() {
+    const [enrollments, teachers, quizAttempts] = await Promise.all([
+      Store.all('teacher_enrollments'), Store.all('teachers'), Store.all('teacher_quiz_attempts')
+    ]);
+    const teacherById = indexBy(teachers);
+    const enrolled = filterBy(enrollments, 'category_id', catId).map(e => {
+      const t = teacherById.get(e.teacher_id);
+      const attempts = filterBy(quizAttempts, 'teacher_id', e.teacher_id).filter(qa => qa.category_id === catId);
+      const last = attempts.length ? attempts[attempts.length - 1] : null;
+      return { t, last };
+    });
+    return `
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-users"></i> Enrolled Teachers (${enrolled.length})</h2></div>
+        ${!enrolled.length ? '<div class="empty-state">No teachers enrolled in this seminar yet.</div>' : `
+        <table><tr><th>Teacher</th><th>Quiz Score</th><th>Status</th></tr>
+          ${enrolled.map(en => `<tr>
+            <td>${UI.escapeHtml(en.t?.name || '—')}</td>
+            <td>${en.last ? en.last.score + '%' : '—'}</td>
+            <td>${en.last?.passed ? '<span class="badge badge-green">Completed</span>' : '<span class="badge badge-blue">In Progress</span>'}</td>
+          </tr>`).join('')}
+        </table>`}
+      </div>`;
+  }
+
+  async function render() {
+    const body = tab === 'activities' ? await renderActivities() : tab === 'quiz' ? await renderQuiz() : tab === 'teachers' ? await renderTeachers() : await renderModules();
+    document.getElementById('content').innerHTML = `
+      <div class="card">
+        <div class="section-head">
+          <h2><i class="fa-solid ${UI.escapeHtml(category.icon)}" style="color:${UI.escapeHtml(category.color)}"></i> ${UI.escapeHtml(category.title)}</h2>
+          <button class="btn btn-red btn-sm" id="deleteCatBtn"><i class="fa-solid fa-trash"></i> Delete Category</button>
+        </div>
+        <p class="mini-note">Slug: ${UI.escapeHtml(category.slug)}</p>
+      </div>
+      ${tabsHtml()}
+      ${body}
+    `;
+    wireEvents();
+  }
+
+  function wireEvents() {
+    document.getElementById('deleteCatBtn')?.addEventListener('click', async () => {
+      if (!confirm('Delete this entire category, including its modules, activities, and quiz questions?')) return;
+      try {
+        await Promise.all([
+          Store.removeWhere('modules', 'category_id', catId),
+          Store.removeWhere('activities', 'category_id', catId),
+          Store.removeWhere('quiz_questions', 'category_id', catId),
+        ]);
+        await Store.remove('categories', catId);
+        UI.flashSet('success', 'Category deleted.');
+        location.href = 'elearning.html';
+      } catch (err) { UI.showError(err); }
+    });
+
+    document.getElementById('addModuleForm')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const title = document.getElementById('moduleTitle').value.trim();
+      if (!title) return;
+      try {
+        const existing = filterBy(await Store.all('modules'), 'category_id', catId);
+        const order = existing.length ? Math.max(...existing.map(m => m.order_num)) + 1 : 1;
+        await Store.insert('modules', { category_id: catId, title, order_num: order });
+        UI.flashSet('success', 'Module added.');
+        location.reload();
+      } catch (err) { UI.showError(err); }
+    });
+    document.querySelectorAll('.del-module').forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('Delete this module?')) return;
+      try { await Store.remove('modules', Number(b.dataset.id)); UI.flashSet('success', 'Module deleted.'); location.reload(); }
+      catch (err) { UI.showError(err); }
+    }));
+
+    document.getElementById('addActivityForm')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const title = document.getElementById('activityTitle').value.trim();
+      if (!title) return;
+      try {
+        const existing = filterBy(await Store.all('activities'), 'category_id', catId);
+        const order = existing.length ? Math.max(...existing.map(a => a.order_num)) + 1 : 1;
+        await Store.insert('activities', { category_id: catId, title, order_num: order });
+        UI.flashSet('success', 'Activity added.');
+        location.reload();
+      } catch (err) { UI.showError(err); }
+    });
+    document.querySelectorAll('.del-activity').forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('Delete this activity?')) return;
+      try { await Store.remove('activities', Number(b.dataset.id)); UI.flashSet('success', 'Activity deleted.'); location.reload(); }
+      catch (err) { UI.showError(err); }
+    }));
+
+    document.getElementById('addQuizForm')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const question = document.getElementById('quizQuestion').value.trim();
+      const options = document.getElementById('quizOptions').value.split('\n').map(s => s.trim()).filter(Boolean);
+      const correct = Number(document.getElementById('quizCorrect').value) - 1;
+      if (!question || options.length < 2) { alert('Please provide a question and at least 2 options.'); return; }
+      if (correct < 0 || correct >= options.length) { alert('Correct option number is out of range.'); return; }
+      try {
+        await Store.insert('quiz_questions', { category_id: catId, question, options, correct_index: correct });
+        UI.flashSet('success', 'Quiz question added.');
+        location.reload();
+      } catch (err) { UI.showError(err); }
+    });
+    document.querySelectorAll('.del-quiz').forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('Delete this quiz question?')) return;
+      try { await Store.remove('quiz_questions', Number(b.dataset.id)); UI.flashSet('success', 'Quiz question deleted.'); location.reload(); }
+      catch (err) { UI.showError(err); }
+    }));
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

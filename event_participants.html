@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event Participants — IncluEd Admin</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside id="sidebar"></aside>
+  <main class="main">
+    <a href="live_events.html" class="btn btn-outline btn-sm" style="margin-bottom:16px"><i class="fa-solid fa-arrow-left"></i> Back to Live Events</a>
+    <div id="flash"></div>
+    <div id="content"></div>
+  </main>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="store.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  if (!(await Auth.guard())) return;
+  renderShell('live_events');
+
+  const id = Number(new URLSearchParams(location.search).get('id') || 0);
+  let event;
+  let allEvents = [];
+  try { allEvents = await Store.all('live_events'); event = indexBy(allEvents).get(String(id)); }
+  catch (err) { UI.showError(err); return; }
+
+  if (!event) {
+    UI.flashSet('error', 'Event not found.');
+    location.href = 'live_events.html';
+    return;
+  }
+  document.title = 'Participants — ' + event.title + ' — IncluEd Admin';
+
+  async function render() {
+    let registrations, teachers;
+    try {
+      [registrations, teachers] = await Promise.all([Store.all('event_registrations'), Store.all('teachers')]);
+    } catch (err) { UI.showError(err); return; }
+
+    const teacherById = indexBy(teachers);
+    // Match registrations to this event by event_id, but also tolerate the case
+    // where the teacher page's register_live_event created a separate live_events
+    // row with the same title/slug (event_id mismatch). Collect all candidate ids.
+    const normTitle = (event.title || '').trim().toLowerCase();
+    const normSlug = (event.slug || '').trim().toLowerCase();
+    const candidateIds = new Set([String(event.id)]);
+    allEvents.forEach(ev => {
+      const t = (ev.title || '').trim().toLowerCase();
+      const s = (ev.slug || '').trim().toLowerCase();
+      if ((normTitle && t === normTitle) || (normSlug && s && s === normSlug)) {
+        candidateIds.add(String(ev.id));
+      }
+    });
+    const participants = registrations
+      .filter(r => candidateIds.has(String(r.event_id)))
+      .map(r => ({ ...r, teacher: teacherById.get(String(r.teacher_id)) }))
+      .sort((a, b) => new Date(a.registered_at) - new Date(b.registered_at));
+
+    let q = (window.__epSearch || '').trim().toLowerCase();
+    const shown = q ? participants.filter(p =>
+      (p.teacher?.name || '').toLowerCase().includes(q) ||
+      (p.teacher?.email || '').toLowerCase().includes(q)
+    ) : participants;
+
+    document.getElementById('content').innerHTML = `
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-video"></i> ${UI.escapeHtml(event.title)}</h2></div>
+        <div class="grid-3">
+          <div><strong>Date:</strong><br>${UI.fmtDate(event.event_date)} · ${UI.escapeHtml(event.event_time || '')}</div>
+          <div><strong>Venue:</strong><br>${UI.escapeHtml(event.venue)}</div>
+          <div><strong>Meeting Link:</strong><br>${event.meeting_link ? `<a href="${UI.escapeHtml(event.meeting_link)}" target="_blank" rel="noopener">${UI.escapeHtml(event.meeting_link)}</a>` : '—'}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head"><h2><i class="fa-solid fa-users"></i> Registered Teachers (${shown.length} / ${event.capacity})</h2></div>
+        <form class="toolbar" onsubmit="return false;" style="margin-bottom:14px">
+          <input id="ep-search" type="text" placeholder="Search teacher name or email…" value="${UI.escapeHtml(q)}" style="flex:1;min-width:200px;padding:8px 10px;border:1px solid var(--border);border-radius:8px">
+        </form>
+        ${!shown.length ? (participants.length ? '<div class="empty-state">No teachers match your search.</div>' : '<div class="empty-state">No teachers have registered for this event yet.</div>') : `
+        <table>
+          <tr><th>Teacher</th><th>Email</th><th>Registered</th><th>Attended</th><th>Certified</th><th style="width:280px">Actions</th></tr>
+          ${shown.map(p => `
+            <tr>
+              <td>${UI.escapeHtml(p.teacher?.name || '—')}</td>
+              <td>${UI.escapeHtml(p.teacher?.email || '—')}</td>
+              <td>${UI.fmtDate(p.registered_at)}<br><span class="mini-note">${UI.escapeHtml(p.registered_at ? new Date(p.registered_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '')}</span></td>
+              <td>${p.attended ? '<span class="badge badge-green">Yes</span>' : '<span class="badge badge-gray">No</span>'}</td>
+              <td>${p.certified ? '<span class="badge badge-green">Yes</span>' : '<span class="badge badge-gray">No</span>'}</td>
+              <td style="white-space:nowrap">
+                ${!p.attended ? `<button class="btn btn-outline btn-sm mark-attended" data-id="${p.id}"><i class="fa-solid fa-check"></i> Mark Attended</button>` : ''}
+                ${p.attended && !p.certified ? `<button class="btn btn-yellow btn-sm issue-cert" data-id="${p.id}"><i class="fa-solid fa-certificate"></i> Issue Certificate</button>` : ''}
+                <button class="btn btn-red btn-sm remove-reg" data-id="${p.id}"><i class="fa-solid fa-trash"></i></button>
+              </td>
+            </tr>`).join('')}
+        </table>`}
+      </div>
+    `;
+
+    const searchInput = document.getElementById('ep-search');
+    if (searchInput) searchInput.addEventListener('input', e => { window.__epSearch = e.target.value; render(); });
+
+    document.querySelectorAll('.mark-attended').forEach(b => b.addEventListener('click', async () => {
+      try { await Store.update('event_registrations', Number(b.dataset.id), { attended: 1 }); UI.flashSet('success', 'Attendance recorded.'); location.reload(); }
+      catch (err) { UI.showError(err); }
+    }));
+    document.querySelectorAll('.issue-cert').forEach(b => b.addEventListener('click', async () => {
+      const regId = Number(b.dataset.id);
+      try {
+        const reg = indexBy(await Store.all('event_registrations')).get(String(regId));
+        if (!reg) return;
+        await Store.update('event_registrations', regId, { certified: 1 });
+        const existing = filterBy(await Store.all('certificates'), 'teacher_id', reg.teacher_id).filter(c => c.event_id === id);
+        if (!existing.length) {
+          await Store.insert('certificates', { teacher_id: reg.teacher_id, category_id: null, event_id: id, type: 'event', score: null, issued_at: new Date().toISOString() });
+        }
+        UI.flashSet('success', 'Certificate issued.');
+        location.reload();
+      } catch (err) { UI.showError(err); }
+    }));
+    document.querySelectorAll('.remove-reg').forEach(b => b.addEventListener('click', async () => {
+      if (!confirm('Remove this registration?')) return;
+      try { await Store.remove('event_registrations', Number(b.dataset.id)); UI.flashSet('success', 'Registration removed.'); location.reload(); }
+      catch (err) { UI.showError(err); }
+    }));
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
